@@ -1,4 +1,3 @@
-```markdown
 # cert-registry-agent
 
 Локальный ИИ-ассистент для ведения реестра SSL/TLS сертификатов, CSR и закрытых ключей.
@@ -162,13 +161,13 @@ pip install langchain-ollama langchain-core langgraph openpyxl pyyaml
 pip install langchain
 ```
 
-Или через `requirements.txt`:
+Если вы завели `requirements.txt`, можно установить зависимости через него:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-`requirements.txt`:
+Пример содержимого `requirements.txt`:
 ```
 langchain-ollama>=0.2.0
 langchain-core>=0.3.0
@@ -250,7 +249,7 @@ CLI-флаги  >  env-переменные  >  config.local.yaml  >  встро
 ```yaml
 # Реестр — полный путь к Excel-файлу и лист по умолчанию
 registry:
-  path: /Users/podmarev/Yandex.Disk.localized/work/SSL-TLS-certificate-registry/IPS_requests_and_certificates.xlsx
+  path: /ABSOLUTE/PATH/TO/IPS_requests_and_certificates.xlsx
   sheet: Реестр
 
 # Каталоги, где лежат сертификаты, ключи и CSR.
@@ -258,8 +257,8 @@ registry:
 # относительные пути из запросов.
 certificates:
   roots:
-    - /Users/podmarev/Yandex.Disk.localized/Documents/IPS
-    - /Users/podmarev/csr_req
+    - /ABSOLUTE/PATH/TO/IPS
+    - /ABSOLUTE/PATH/TO/csr_req
 
 # Параметры Ollama
 ollama:
@@ -300,11 +299,11 @@ python cert_registry_agent.py --print-config
 
 ```
 ── Конфигурация ──────────────────────────────────────────────
-  Реестр:      /Users/podmarev/Yandex.Disk.localized/work/SSL-TLS-certificate-registry/IPS_requests_and_certificates.xlsx
+  Реестр:      /ABSOLUTE/PATH/TO/IPS_requests_and_certificates.xlsx
   Лист:        Реестр
   Roots (2):
-    - /Users/podmarev/Yandex.Disk.localized/Documents/IPS
-    - /Users/podmarev/csr_req
+    - /ABSOLUTE/PATH/TO/IPS
+    - /ABSOLUTE/PATH/TO/csr_req
   Модель:      t-tech/T-lite-it-2.1:q8_0
   Ollama:      http://localhost:11434
   dry_run:     False
@@ -580,11 +579,11 @@ agent:
 | `cert_registry_agent.py` | ✅ да | Исходник — явно разрешён в блоке «Исключения» `.gitignore` |
 | `README.md` | ✅ да | Явно разрешён |
 | `.gitignore` | ✅ да | Явно разрешён |
-| `requirements.txt` | ✅ да | Явно разрешён |
+| `requirements.txt` | ✅ да, если создан | Файл зависимостей проекта |
 | `config.example.yaml` | ✅ да | Явно разрешён (шаблон без приватных путей) |
 | `.gitattributes` | ✅ да | Явно разрешён |
 | `.pre-commit-config.yaml` | ✅ да | Явно разрешён (по желанию) |
-| `LLM.md` | ⚠️ нет | Раскомментируйте `LLM.md` в блоке «Рабочие заметки», если хотите его в репозитории |
+| `LLM.md` | ✅ да | Рабочие заметки проекта, уже отслеживаются Git |
 | `config.local.yaml` | ❌ **нет** | Содержит реальные пути — **главная причина** этого раздела |
 | `.venv/`, `.venv-new/` | ❌ нет | Виртуальные окружения не нужны в Git |
 | `IPS_requests_and_certificates.xlsx` | ❌ нет | `*.xlsx` в списке игнорируемых — реестр содержит PII |
@@ -593,7 +592,7 @@ agent:
 
 ### Файл `.gitignore`
 
-Создайте в корне проекта файл `.gitignore` со следующим содержимым:
+В корне проекта уже есть `.gitignore`; он должен содержать правила такого типа:
 
 ```gitignore
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1002,7 +1001,7 @@ pre-commit run --all-files
 
 - [ ] `config.local.yaml` создан, содержит ваши пути и **не закоммичен**
 - [ ] `config.example.yaml` закоммичен и содержит только плейсхолдеры
-- [ ] `.gitignore` создан и закоммичен
+- [ ] `.gitignore` проверен и закоммичен
 - [ ] `git ls-files` не содержит `config.local.*`, `*.key`, `*.pem`, `*.crt`, `*.csr`, `*.xlsx`
 - [ ] `git log --all --full-history` не находит криптоматериалов и реестра
 - [ ] Все ключи и сертификаты, которые могли утечь, отозваны и перевыпущены
@@ -1078,7 +1077,7 @@ pip install langchain
 
 ```bash
 # Существует ли файл физически
-ls -la "/Users/podmarev/Yandex.Disk.localized/Documents/IPS/SSL/VISA/..."
+ls -la /ABSOLUTE/PATH/TO/IPS/SSL/VISA/...
 
 # Что именно настроено в конфиге
 python cert_registry_agent.py --print-config
@@ -1096,8 +1095,8 @@ python cert_registry_agent.py --print-config
 ```yaml
 certificates:
   roots:
-    - /Users/podmarev/Yandex.Disk.localized/Documents/IPS
-    - /Users/podmarev/csr_req
+    - /ABSOLUTE/PATH/TO/IPS
+    - /ABSOLUTE/PATH/TO/csr_req
 ```
 
 ### ❌ `TypeError: 'type' object is not subscriptable` / ошибки аннотаций
@@ -1235,7 +1234,7 @@ cert-registry-agent/
 ├── cert_registry_agent.py      # основной скрипт
 ├── config.example.yaml         # ШАБЛОН конфига (коммитится)
 ├── config.local.yaml           # локальный конфиг (НЕ коммитится, в .gitignore)
-├── requirements.txt
+├── requirements.txt          # (опционально)
 ├── README.md
 ├── .gitignore
 ├── .gitattributes              # (опционально)
@@ -1302,4 +1301,3 @@ MIT — используйте свободно, включая коммерче
 - [openpyxl](https://openpyxl.readthedocs.io/) — работа с Excel.
 - [PyYAML](https://pyyaml.org/) — чтение конфигурации.
 - [OpenSSL](https://www.openssl.org/) — криптографический бэкенд.
-```
