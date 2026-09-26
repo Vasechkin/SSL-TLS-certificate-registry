@@ -55,7 +55,7 @@
 
 | Компонент | Версия | Примечание |
 |---|---|---|
-| Python | ≥ 3.10 | Используется `list[str]`, `dict \| None` |
+| Python | **≥ 3.10** | Скрипт использует `list[str]`, `dict \| None`. **Python 3.9 не подойдёт** — см. раздел «Устранение неполадок». |
 | `openssl` | любая современная | Должен быть в `PATH` |
 | [Ollama](https://ollama.com/download) | ≥ 0.3 | Запущен локально |
 | ОС | Linux / macOS / Windows (WSL) | Проверено на Linux/macOS |
@@ -73,30 +73,70 @@ curl -fsSL https://ollama.com/install.sh | sh
 # Запустить сервер (обычно стартует как сервис автоматически)
 ollama serve &
 
-# Скачать рекомендуемую модель
-ollama pull t-lite-it-2.1
+# Скачать рекомендуемую модель (полное имя!)
+ollama pull t-tech/T-lite-it-2.1:q4_K_M
 
-# Проверить, что модель отвечает и поддерживает tools
-ollama run t-lite-it-2.1 "Привет! Ответь одним словом: работает?"
+# Проверить, что модель загружена и умеет вызывать инструменты
+ollama list
+ollama show t-tech/T-lite-it-2.1:q4_K_M | grep capabilities
+# В выводе должно быть: capabilities: tools
 ```
 
+> ⚠️ **Имя модели.** В реестре Ollama модель называется **`t-tech/T-lite-it-2.1:q4_K_M`**, а не `t-lite-it-2.1`. Именно поэтому скрипт по умолчанию получает ошибку `model 't-lite-it-2.1' not found`. Используйте полное имя при загрузке и при запуске скрипта.
+
 > **Какие модели подходят.** Нужна поддержка **tool calling**. Хорошо работают:
-> `t-lite-it-2.1`, `qwen2.5:7b`, `qwen2.5:14b`, `llama3.1:8b`, `mistral-nemo`,
-> `DiTy/gemma-2-9b-it-russian-function-calling` (загружается через `ollama create` из GGUF).
+> `t-tech/T-lite-it-2.1:q4_K_M`, `qwen2.5:7b`, `qwen2.5:14b`, `llama3.1:8b`, `mistral-nemo`,
+> `DiTy/gemma-2-9b-it-russian-function-calling`.
 >
 > Модели без tool calling (например, ванильные `gemma2`, `phi3`) не подойдут — агент не сможет вызывать инструменты.
+>
+> Проверка поддержки инструментов для любой модели:
+> ```bash
+> ollama show <model> | grep capabilities
+> ```
 
-### 2. Клонировать репозиторий и создать окружение
+### 2. Клонировать репозиторий
 
 ```bash
 git clone <repo-url> cert-registry-agent
 cd cert-registry-agent
-
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
 ```
 
-### 3. Установить Python-зависимости
+### 3. Установить Python 3.10+
+
+Убедитесь, что у вас Python **не ниже 3.10**:
+
+```bash
+python3 --version
+# Python 3.10.x или выше
+```
+
+Если версия ниже — установите свежий Python:
+
+```bash
+# macOS (Homebrew)
+brew install python@3.12
+
+# Debian/Ubuntu
+sudo apt update && sudo apt install -y python3.12 python3.12-venv python3-pip
+
+# Fedora
+sudo dnf install -y python3.12 python3-pip
+```
+
+### 4. Создать виртуальное окружение
+
+```bash
+# Явно указываем Python 3.12, чтобы не подхватился старый 3.9
+python3.12 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+# Проверим, что активировалась нужная версия
+python --version
+# Python 3.12.x
+```
+
+### 5. Установить Python-зависимости
 
 ```bash
 pip install --upgrade pip
@@ -117,7 +157,7 @@ langgraph>=0.2.0
 openpyxl>=3.1.0
 ```
 
-### 4. Проверить, что `openssl` доступен
+### 6. Проверить, что `openssl` доступен
 
 ```bash
 openssl version
@@ -141,8 +181,17 @@ brew install openssl
 
 ```bash
 python cert_registry_agent.py \
+  --model t-tech/T-lite-it-2.1:q4_K_M \
   --registry IPS_requests_and_certificates.xlsx \
   --sheet Реестр \
+  "Разбери сертификат IPS/SSL/tbank/openapi-mps.cer и покажи CN, издателя и дату окончания"
+```
+
+Чтобы не повторять имя модели каждый раз — задайте переменную окружения:
+
+```bash
+export REGISTRY_MODEL="t-tech/T-lite-it-2.1:q4_K_M"
+python cert_registry_agent.py --registry IPS_requests_and_certificates.xlsx --sheet Реестр \
   "Разбери сертификат IPS/SSL/tbank/openapi-mps.cer и покажи CN, издателя и дату окончания"
 ```
 
@@ -166,7 +215,7 @@ python cert_registry_agent.py [опции] [запрос...]
 
 | Опция | По умолчанию | Описание |
 |---|---|---|
-| `--model` | `t-lite-it-2.1` | Имя модели в Ollama. Также читается из `REGISTRY_MODEL`. |
+| `--model` | `t-tech/T-lite-it-2.1:q4_K_M` | Имя модели в Ollama. Также читается из `REGISTRY_MODEL`. |
 | `--base-url` | `http://localhost:11434` | Адрес Ollama. Также `OLLAMA_HOST`. |
 | `--registry` | `IPS_requests_and_certificates.xlsx` | Путь к Excel-реестру. Подсказка для модели. |
 | `--sheet` | `Реестр` | Имя листа по умолчанию. |
@@ -272,7 +321,119 @@ python cert_registry_agent.py --dry-run \
 
 ## Устранение неполадок
 
-### «Connection refused» при обращении к Ollama
+### ❌ `zsh: command not found: python`
+
+В macOS/Linux команда `python` часто отсутствует — есть только `python3`.
+Есть три варианта.
+
+**Вариант 1 — использовать `python3` (быстро):**
+
+```bash
+python3 cert_registry_agent.py --model t-tech/T-lite-it-2.1:q4_K_M ...
+```
+
+**Вариант 2 — venv (рекомендуется).** В активированном окружении
+появляется команда `python`:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python --version         # Python 3.12.x
+```
+
+**Вариант 3 — алиас в `~/.zshrc`:**
+
+```bash
+echo 'alias python=python3' >> ~/.zshrc
+echo 'alias pip=pip3'       >> ~/.zshrc
+source ~/.zshrc
+```
+
+> ⚠️ Это создаст `python` = `python3` **глобально**. Безопаснее
+> вариант 2. Чтобы убрать — удалите строки из `~/.zshrc`.
+
+### ❌ `ollama._types.ResponseError: model 't-lite-it-2.1' not found (status code: 404)`
+
+Причина — в реестре Ollama модель называется **`t-tech/T-lite-it-2.1:q4_K_M`**
+(или `:q8_0`, `:fp16` — зависит от квантования). Короткое имя `t-lite-it-2.1`
+не найдётся.
+
+**Что делать:**
+
+1. Загрузите модель с полным именем:
+
+   ```bash
+   ollama pull t-tech/T-lite-it-2.1:q4_K_M
+   ```
+
+2. Убедитесь, что она есть:
+
+   ```bash
+   ollama list
+   ollama show t-tech/T-lite-it-2.1:q4_K_M | grep capabilities
+   # capabilities: tools
+   ```
+
+3. Передайте полное имя в скрипт:
+
+   ```bash
+   python cert_registry_agent.py \
+     --model t-tech/T-lite-it-2.1:q4_K_M \
+     --registry IPS_requests_and_certificates.xlsx --sheet Реестр \
+     "Разбери сертификат IPS/SSL/tbank/openapi-mps.cer"
+   ```
+
+   Или через переменную окружения:
+
+   ```bash
+   export REGISTRY_MODEL="t-tech/T-lite-it-2.1:q4_K_M"
+   ```
+
+   Либо поменяйте значение по умолчанию в `cert_registry_agent.py`:
+
+   ```python
+   parser.add_argument("--model",
+       default=os.environ.get("REGISTRY_MODEL", "t-tech/T-lite-it-2.1:q4_K_M"),
+       help="Имя модели в Ollama")
+   ```
+
+### ❌ `TypeError: 'type' object is not subscriptable` / ошибки аннотаций
+
+Причина — используется **Python 3.9**. Скрипт написан под Python 3.10+,
+где появился синтаксис `list[str]`, `dict | None`.
+
+Проверьте версию:
+
+```bash
+python --version
+```
+
+Если это 3.9 — есть два пути:
+
+**Путь А (рекомендуемый):** пересоздайте venv с Python 3.10+:
+
+```bash
+brew install python@3.12              # macOS
+python3.12 -m venv .venv-new
+source .venv-new/bin/activate
+pip install --upgrade pip
+pip install langchain-ollama langchain-core langgraph openpyxl
+python --version                      # 3.12.x
+```
+
+**Путь Б (быстрый):** адаптируйте скрипт под 3.9. Замените в
+`cert_registry_agent.py` все аннотации вида `list[str]` и `dict | None`
+на совместимые:
+
+```python
+from typing import Optional, List, Dict, Any, Tuple
+
+# list[str]          →  List[str]
+# dict | None        →  Optional[Dict[str, Any]]
+# tuple[int, str, str] →  Tuple[int, str, str]
+```
+
+### ❌ `Connection refused` при обращении к Ollama
 
 ```bash
 # Проверить, что сервер запущен
@@ -288,24 +449,42 @@ ollama serve
 export OLLAMA_HOST=http://192.168.1.10:11434
 ```
 
+### ⚠️ `NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'`
+
+Это **предупреждение, а не ошибка**. Работе не мешает — можно игнорировать.
+Если раздражает, понизьте `urllib3`:
+
+```bash
+pip install 'urllib3<2'
+```
+
+> Учтите, что это может задеть другие пакеты. Применяйте только внутри
+> изолированного venv.
+
+### ⚠️ `LangChainPendingDeprecationWarning: The default value of 'allowed_objects' will change...`
+
+Тоже **предупреждение**. Приходит из `langgraph` и не мешает работе.
+Отключить конкретно его можно так:
+
+```python
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning,
+                        module="langgraph")
+```
+
 ### Модель не вызывает инструменты
 
 Признак: агент отвечает текстом, но не выполняет разбор файла.
+
 Причины:
 
-- выбранная модель не поддерживает tool calling — переключитесь на
-  `qwen2.5:7b`, `llama3.1:8b` или `t-lite-it-2.1`;
+- выбранная модель не поддерживает tool calling — проверьте
+  `ollama show <model> | grep capabilities`. Переключитесь на
+  `t-tech/T-lite-it-2.1:q4_K_M`, `qwen2.5:7b` или `llama3.1:8b`;
 - контекст переполнен — уменьшите размер входного запроса или
   увеличьте `num_ctx` в `build_agent()`;
 - модель не поняла формулировку — уточните путь и действие
   («разбери файл …», «найди в папке …»).
-
-Проверить поддержку tool calling у модели:
-
-```bash
-ollama show t-lite-it-2.1
-# В выводе должно быть: capabilities: tools
-```
 
 ### `openssl: command not found`
 
@@ -391,6 +570,38 @@ cert-registry-agent/
     ├── bulk_scan.md
     └── update_registry.md
 ```
+
+---
+
+## Проверочный чек-лист перед первым запуском
+
+Пройдитесь по списку — это избавит от 90 % ошибок:
+
+```bash
+# 1. Python ≥ 3.10 в активном venv
+python --version                # 3.10+
+
+# 2. openssl в PATH
+openssl version                 # OpenSSL 3.x
+
+# 3. Ollama отвечает
+curl -s http://localhost:11434/api/tags | head
+
+# 4. Модель загружена и умеет tools
+ollama list | grep t-lite
+ollama show t-tech/T-lite-it-2.1:q4_K_M | grep capabilities
+
+# 5. Реестр на месте
+ls -la IPS_requests_and_certificates.xlsx
+
+# 6. Пакеты установлены
+python -c "import langchain_ollama, langgraph, openpyxl; print('OK')"
+
+# 7. Сертификат для теста существует
+ls -la IPS/SSL/tbank/openapi-mps.cer
+```
+
+Если все семь пунктов зелёные — агент заработает с первого раза.
 
 ---
 

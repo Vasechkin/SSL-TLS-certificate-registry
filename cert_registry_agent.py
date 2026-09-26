@@ -422,7 +422,7 @@ def main() -> int:
     global DRY_RUN
 
     parser = argparse.ArgumentParser(description="SSL/CSR Registry Agent (Ollama)")
-    parser.add_argument("--model", default=os.environ.get("REGISTRY_MODEL", "t-lite-it-2.1"),
+    parser.add_argument("--model", default=os.environ.get("REGISTRY_MODEL", "t-tech/T-lite-it-2.1:q8_0"),
                         help="Имя модели в Ollama (по умолчанию t-lite-it-2.1)")
     parser.add_argument("--base-url", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
                         help="Адрес Ollama")
