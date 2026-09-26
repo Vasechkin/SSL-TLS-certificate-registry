@@ -5,9 +5,14 @@
   - анализ X.509 сертификатов (PEM/DER/CRT/CER) через openssl;
   - анализ CSR (.csr, .req) через openssl;
   - безопасный анализ закрытых ключей (только метаданные);
-  - поиск файлов в директориях;
+  - поиск файлов в настроенных каталогах;
   - чтение/запись реестра в Excel (.xlsx) через openpyxl;
   - всё через локальную LLM в Ollama с поддержкой tool calling.
+
+Конфигурация:
+  Все приватные пути (к реестру, к каталогам с сертификатами) и параметры
+  Ollama вынесены в config.local.yaml. Он перечислен в .gitignore и в
+  репозиторий не попадает. Шаблон — config.example.yaml.
 
 Безопасность: содержимое закрытых ключей НИКОГДА не выводится в модель.
 """
@@ -15,48 +20,261 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
-from langgraph.prebuilt import create_react_agent
 
 try:
     from openpyxl import load_workbook
-    from openpyxl.utils import column_index_from_string, get_column_letter
+    from openpyxl.utils import column_index_from_string
 except ImportError:
-    load_workbook = None  # проверим позже
+    load_workbook = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Глобальное состояние
+# Конфигурация
 # ─────────────────────────────────────────────────────────────────────────────
 
 OPENSSL = shutil.which("openssl") or "openssl"
-DRY_RUN = False  # переключается флагом --dry-run
+DRY_RUN = False
 
-SYSTEM_PROMPT = """Ты — ассистент по управлению реестром сертификатов, ключей и CSR.
+DEFAULT_CONFIG_PATHS = [
+    Path("config.local.yaml"),
+    Path("config.local.yml"),
+    Path.home() / ".config" / "cert-registry-agent" / "config.yaml",
+    Path.home() / ".cert-registry-agent.yaml",
+]
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "registry": {
+        "path": "IPS_requests_and_certificates.xlsx",
+        "sheet": "Реестр",
+    },
+    "certificates": {
+        "roots": [],
+    },
+    "ollama": {
+        "model": "t-tech/T-lite-it-2.1:q8_0",
+        "base_url": "http://localhost:11434",
+        "temperature": 0.0,
+        "num_ctx": 8192,
+    },
+    "agent": {
+        "dry_run": False,
+        "max_rows_in_registry_read": 30,
+    },
+}
+
+CONFIG: dict[str, Any] = {}
+
+
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    result = dict(base)
+    for k, v in overlay.items():
+        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+def _resolve_config_path(explicit: Optional[str] = None) -> Optional[Path]:
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.exists() else None
+
+    env_path = os.environ.get("REGISTRY_CONFIG")
+    if env_path:
+        p = Path(env_path).expanduser()
+        return p if p.exists() else None
+
+    for p in DEFAULT_CONFIG_PATHS:
+        if p.exists():
+            return p
+    return None
+
+
+def load_config(explicit: Optional[str] = None) -> dict:
+    cfg = {
+        "registry": dict(DEFAULT_CONFIG["registry"]),
+        "certificates": dict(DEFAULT_CONFIG["certificates"]),
+        "ollama": dict(DEFAULT_CONFIG["ollama"]),
+        "agent": dict(DEFAULT_CONFIG["agent"]),
+    }
+
+    path = _resolve_config_path(explicit)
+    if path is None:
+        if explicit:
+            print(f"⚠  Указанный --config {explicit} не найден, "
+                  f"используются значения по умолчанию.", file=sys.stderr)
+        return cfg
+
+    if yaml is None:
+        print("⚠  PyYAML не установлен, config.local.yaml проигнорирован. "
+              "Установите: pip install pyyaml", file=sys.stderr)
+        return cfg
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except yaml.YAMLError as e:
+        print(f"⚠  Ошибка чтения {path}: {e}", file=sys.stderr)
+        return cfg
+    except OSError as e:
+        print(f"⚠  Не удалось открыть {path}: {e}", file=sys.stderr)
+        return cfg
+
+    if not isinstance(data, dict):
+        print(f"⚠  {path} должен содержать YAML-словарь на верхнем уровне.",
+              file=sys.stderr)
+        return cfg
+
+    cfg = _deep_merge(cfg, data)
+
+    if not data.get("ollama", {}).get("model") and os.environ.get("REGISTRY_MODEL"):
+        cfg["ollama"]["model"] = os.environ["REGISTRY_MODEL"]
+    if not data.get("ollama", {}).get("base_url") and os.environ.get("OLLAMA_HOST"):
+        cfg["ollama"]["base_url"] = os.environ["OLLAMA_HOST"]
+
+    return cfg
+
+
+def _get_roots() -> list[Path]:
+    """Вернуть список корней certificates.roots как Path-объектов."""
+    roots = CONFIG["certificates"].get("roots") or []
+    if isinstance(roots, str):
+        roots = [roots]
+    return [Path(r).expanduser() for r in roots]
+
+
+def _resolve_crypto_path(path: str) -> Optional[Path]:
+    """
+    Разрешить путь к криптофайлу.
+
+    Порядок попыток:
+      1. Как есть (абсолютный или относительно текущей рабочей директории).
+      2. Присоединить к каждому certificates.root из конфига.
+      3. Отбросить первый компонент пути, если он совпадает с именем
+         (basename) одного из roots, и присоединить оставшуюся часть.
+      4. Присоединить к родителю каждого root — на случай, если в реестре
+         путь записан как "IPS/SSL/...", а root настроен как ".../IPS".
+
+    Возвращает Path, если файл существует, иначе None.
+    """
+    if not path:
+        return None
+
+    p = Path(path).expanduser()
+
+    # 1. Как есть
+    if p.exists():
+        return p
+    if p.is_absolute():
+        return None
+
+    roots = _get_roots()
+    if not roots:
+        return None
+
+    # 2. Простой join с каждым root
+    for rp in roots:
+        candidate = rp / p
+        if candidate.exists():
+            return candidate
+
+    # 3. Отбросить первый компонент, если он совпадает с basename root
+    parts = p.parts
+    if len(parts) >= 2:
+        first = parts[0]
+        rest = Path(*parts[1:])
+        for rp in roots:
+            if rp.name == first:
+                candidate = rp / rest
+                if candidate.exists():
+                    return candidate
+
+    # 4. Join с родителем root (частый случай: root = ".../IPS",
+    #    а в реестре путь записан как "IPS/SSL/...")
+    for rp in roots:
+        candidate = rp.parent / p
+        if candidate.exists():
+            return candidate
+
+    return None
+
+
+def _not_found_error(path: str) -> dict:
+    """Стандартизованный ответ, когда файл не найден."""
+    roots = [str(r) for r in _get_roots()]
+    return {
+        "error": f"file not found: {path}",
+        "hint": ("Путь может быть относительным — попробуйте передать полный путь "
+                 "или проверьте certificates.roots в config.local.yaml."),
+        "searched_in_roots": roots or ["(certificates.roots пуст в конфиге)"],
+        "cwd": str(Path.cwd()),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Системный промпт (строится динамически из config)
+# ─────────────────────────────────────────────────────────────────────────────
+
+SYSTEM_PROMPT_TEMPLATE = """Ты — ассистент по управлению реестром сертификатов, ключей и CSR.
 Работаешь с локальными файлами (PEM, CRT, CER, CSR, KEY) и таблицей реестра (Excel).
+
+Текущая конфигурация:
+- Реестр: {registry_path}
+- Лист по умолчанию: {registry_sheet}
+- Каталоги с сертификатами:
+{roots_list}
 
 Правила:
 1. Для анализа сертификата ВСЕГДА вызывай parse_certificate.
 2. Для анализа CSR — parse_csr.
 3. Для анализа ключа — parse_private_key (он вернёт только метаданные,
    содержимое закрытого ключа тебе недоступно — так и должно быть).
-4. Файлы ищи через find_files, реестры — через find_registry_files.
-5. Изменения в реестр вноси ТОЛЬКО через update_registry_cell или add_registry_row.
-   Перед записью сначала прочитай реестр (read_registry) — узнай номера строк и колонок.
-6. Отвечай на русском, кратко, по делу. Приводи конкретные значения
+4. Пути. Если пользователь передал относительный путь (например,
+   "IPS/SSL/VISA/foo.pem"), передавай его в parse_* БЕЗ изменений —
+   инструмент сам попробует разрешить его через certificates.roots.
+   Не склеивай пути вручную.
+5. Если parse_* вернул ошибку "file not found" и подсказал searched_in_roots:
+   - сначала перепроверь путь через find_files (можно без аргументов —
+     тогда поиск идёт по всем roots из конфига);
+   - если find_files не нашёл файл, честно сообщи пользователю и попроси
+     уточнить полный путь. НЕ выдумывай пути и НЕ считай, что файл есть.
+6. Изменения в реестр вноси ТОЛЬКО через update_registry_cell или
+   add_registry_row. Перед записью сначала прочитай реестр (read_registry) —
+   узнай номера строк и колонок. Если путь к реестру не указан —
+   используй путь из конфигурации.
+7. Отвечай на русском, кратко, по делу. Приводи конкретные значения
    (subject, issuer, not_before, not_after, serial, SHA-256 отпечаток).
-7. Если чего-то не хватает (пути, имени листа, номера строки) — сначала уточни
-   у пользователя, потом действуй.
+8. Если чего-то не хватает (пути, имени листа, номера строки) — сначала
+   уточни у пользователя, потом действуй.
 """
+
+
+def build_system_prompt() -> str:
+    roots = CONFIG["certificates"]["roots"] or ["(не заданы)"]
+    if isinstance(roots, str):
+        roots = [roots]
+    roots_list = "\n".join(f"  - {r}" for r in roots)
+    return SYSTEM_PROMPT_TEMPLATE.format(
+        registry_path=CONFIG["registry"]["path"],
+        registry_sheet=CONFIG["registry"]["sheet"],
+        roots_list=roots_list,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -88,9 +306,10 @@ def _x509_raw(path: str, inform: str, extra: list[str]) -> Optional[str]:
 
 
 def _parse_x509(path: str) -> dict:
-    p = Path(path).expanduser()
-    if not p.exists():
-        return {"error": f"file not found: {p}"}
+    resolved = _resolve_crypto_path(path)
+    if resolved is None:
+        return _not_found_error(path)
+    p = resolved
 
     for inform in ("PEM", "DER"):
         base = _x509_raw(str(p), inform,
@@ -99,7 +318,7 @@ def _parse_x509(path: str) -> dict:
         if base is None:
             continue
 
-        result: dict[str, Any] = {"path": str(p), "format": inform}
+        result: dict[str, Any] = {"path": str(p), "input_path": path, "format": inform}
         for line in base.splitlines():
             line = line.strip()
             if line.startswith("subject="):
@@ -126,51 +345,49 @@ def _parse_x509(path: str) -> dict:
 
         return result
 
-    return {"error": "openssl x509 не смог разобрать файл (не PEM/DER?)"}
+    return {"path": str(p), "input_path": path,
+            "error": "openssl x509 не смог разобрать файл (не PEM/DER?)"}
 
 
 def _parse_csr(path: str) -> dict:
-    p = Path(path).expanduser()
-    if not p.exists():
-        return {"error": f"file not found: {p}"}
+    resolved = _resolve_crypto_path(path)
+    if resolved is None:
+        return _not_found_error(path)
+    p = resolved
 
     code, out, err = _run_text(
         [OPENSSL, "req", "-in", str(p), "-noout", "-subject", "-verify"]
     )
     if code != 0:
-        return {"path": str(p), "error": err.strip()[:300] or "openssl req failed"}
+        return {"path": str(p), "input_path": path,
+                "error": err.strip()[:300] or "openssl req failed"}
 
-    result: dict[str, Any] = {"path": str(p)}
+    result: dict[str, Any] = {"path": str(p), "input_path": path}
     for line in out.splitlines():
         line = line.strip()
         if line.startswith("subject="):
             result["subject"] = line.split("=", 1)[1].strip()
-        elif line.startswith("verify OK") or "verify OK" in line:
+        elif "verify OK" in line:
             result["signature"] = "OK"
 
-    # SAN из CSR (атрибут extensions)
-    code, out, _ = _run_text(
-        [OPENSSL, "req", "-in", str(p), "-noout", "-text"]
-    )
+    code, out, _ = _run_text([OPENSSL, "req", "-in", str(p), "-noout", "-text"])
     if code == 0:
-        m = None
         for line in out.splitlines():
             if "Subject Alternative Name" in line:
-                m = line.split(":", 1)[1].strip()
-        if m:
-            result["san"] = m
+                result["san"] = line.split(":", 1)[1].strip()
+                break
 
     return result
 
 
 def _parse_key(path: str) -> dict:
-    p = Path(path).expanduser()
-    if not p.exists():
-        return {"error": f"file not found: {p}"}
+    resolved = _resolve_crypto_path(path)
+    if resolved is None:
+        return _not_found_error(path)
+    p = resolved
 
-    result: dict[str, Any] = {"path": str(p)}
+    result: dict[str, Any] = {"path": str(p), "input_path": path}
 
-    # Проверка валидности без раскрытия содержимого
     code, out, err = _run_text([OPENSSL, "pkey", "-in", str(p), "-noout", "-check"])
     if code != 0:
         result["status"] = "encrypted or invalid"
@@ -185,7 +402,6 @@ def _parse_key(path: str) -> dict:
     elif "ED25519" in out.upper():
         result["algorithm"] = "Ed25519"
 
-    # SHA-256 публичной части ключа (безопасно)
     code, pub_der, _ = _run_bytes(
         [OPENSSL, "pkey", "-in", str(p), "-pubout", "-outform", "DER"]
     )
@@ -202,49 +418,96 @@ def _parse_key(path: str) -> dict:
 @tool
 def parse_certificate(path: str) -> dict:
     """Разобрать X.509 сертификат (PEM/DER/CRT/CER).
-    Возвращает subject, issuer, not_before, not_after, serial, sha256_fingerprint,
-    SAN, basicConstraints, is_ca. Ничего не пишет на диск."""
+
+    Путь может быть относительным — инструмент сам разрешает его через
+    certificates.roots из конфига. Возвращает subject, issuer, not_before,
+    not_after, serial, sha256_fingerprint, SAN, basicConstraints, is_ca.
+    Если файл не найден — вернёт error + searched_in_roots."""
     return _parse_x509(path)
 
 
 @tool
 def parse_csr(path: str) -> dict:
-    """Разобрать CSR/PKCS#10 (.csr, .req). Возвращает subject, SAN, статус подписи."""
+    """Разобрать CSR/PKCS#10 (.csr, .req). Путь разрешается через roots.
+    Возвращает subject, SAN, статус подписи."""
     return _parse_csr(path)
 
 
 @tool
 def parse_private_key(path: str) -> dict:
     """Проверить закрытый ключ (RSA/EC/Ed25519). Возвращает только метаданные:
-    алгоритм, статус, SHA-256 публичной части. Содержимое ключа не раскрывается."""
+    алгоритм, статус, SHA-256 публичной части. Содержимое ключа не раскрывается.
+    Путь разрешается через roots."""
     return _parse_key(path)
 
 
 @tool
-def find_files(directory: str, extensions: Optional[list[str]] = None) -> list[str]:
-    """Найти файлы в каталоге (рекурсивно).
+def resolve_path(path: str) -> dict:
+    """Разрешить относительный путь через certificates.roots из конфига.
+    Возвращает {"resolved": "/abs/path", "exists": true/false} или {"error": ...}.
+    Полезно, если нужно проверить существование файла до его разбора."""
+    resolved = _resolve_crypto_path(path)
+    if resolved is None:
+        return _not_found_error(path)
+    return {"input_path": path, "resolved": str(resolved), "exists": True}
+
+
+@tool
+def list_certificate_roots() -> dict:
+    """Показать текущую конфигурацию: путь к реестру, лист по умолчанию,
+    корневые каталоги с сертификатами. Вызывай, если не знаешь, где искать."""
+    return {
+        "registry_path": CONFIG["registry"]["path"],
+        "registry_sheet": CONFIG["registry"]["sheet"],
+        "certificate_roots": [str(r) for r in _get_roots()],
+    }
+
+
+@tool
+def find_files(directory: str = "", extensions: Optional[list[str]] = None) -> list[str]:
+    """Найти файлы (рекурсивно) по расширениям.
+
+    directory — если пусто, ищет во всех каталогах из certificates.roots.
     extensions — например ['.csr', '.pem', '.crt', '.cer', '.key'].
-    Если не указать — вернёт файлы с типичными расширениями."""
-    root = Path(directory).expanduser()
-    if not root.exists() or not root.is_dir():
-        return [f"error: not a directory: {root}"]
+    По умолчанию ищет типичные крипто-расширения."""
+    if directory:
+        roots = [Path(directory).expanduser()]
+    else:
+        roots = _get_roots()
+
+    if not roots:
+        return ["error: directory не указан и certificates.roots пуст в config.local.yaml"]
+
     if not extensions:
         extensions = [".csr", ".req", ".pem", ".crt", ".cer", ".key", ".p7b", ".xlsx"]
     exts = {e.lower() for e in extensions}
+
     found: list[str] = []
-    for p in root.rglob("*"):
-        if p.is_file() and p.suffix.lower() in exts:
-            found.append(str(p))
+    for root in roots:
+        if not root.exists() or not root.is_dir():
+            found.append(f"error: not a directory: {root}")
+            continue
+        for p in root.rglob("*"):
+            if p.is_file() and p.suffix.lower() in exts:
+                found.append(str(p))
     return sorted(found)
 
 
 @tool
-def find_registry_files(directory: str) -> list[str]:
-    """Найти файлы реестра (*.xlsx) в каталоге рекурсивно."""
-    root = Path(directory).expanduser()
-    if not root.exists():
-        return [f"error: not found: {root}"]
-    return sorted(str(p) for p in root.rglob("*.xlsx"))
+def find_registry_files(directory: str = "") -> list[str]:
+    """Найти файлы реестра (*.xlsx) в каталоге рекурсивно.
+    Если directory пусто — ищет во всех certificates.roots."""
+    roots = [Path(directory).expanduser()] if directory else _get_roots()
+    if not roots:
+        return ["error: directory не указан и certificates.roots пуст в config.local.yaml"]
+
+    found: list[str] = []
+    for root in roots:
+        if not root.exists():
+            found.append(f"error: not found: {root}")
+            continue
+        found.extend(str(p) for p in root.rglob("*.xlsx"))
+    return sorted(found)
 
 
 def _require_openpyxl() -> Optional[str]:
@@ -253,29 +516,48 @@ def _require_openpyxl() -> Optional[str]:
     return None
 
 
+def _resolve_registry_path(path: str) -> str:
+    if path:
+        return path
+    return CONFIG["registry"]["path"]
+
+
+def _resolve_registry_sheet(sheet: Optional[str]) -> str:
+    if sheet:
+        return sheet
+    return CONFIG["registry"]["sheet"]
+
+
 @tool
-def read_registry(path: str, sheet: Optional[str] = None, max_rows: int = 30) -> dict:
+def read_registry(path: str = "", sheet: Optional[str] = None, max_rows: int = 0) -> dict:
     """Прочитать лист Excel-реестра.
-    Возвращает sheet_names, headers (строка заголовков), rows (первые max_rows строк
-    с указанием номера строки). Используй для поиска нужной строки/колонки."""
+
+    path — если пусто, берётся из конфига (registry.path).
+    sheet — если не указан, берётся из конфига (registry.sheet).
+    max_rows — если 0, берётся из конфига (agent.max_rows_in_registry_read)."""
     err = _require_openpyxl()
     if err:
         return {"error": err}
+
+    path = _resolve_registry_path(path)
+    sheet = _resolve_registry_sheet(sheet)
+    if not max_rows:
+        max_rows = int(CONFIG["agent"]["max_rows_in_registry_read"])
+
     p = Path(path).expanduser()
     if not p.exists():
-        return {"error": f"file not found: {p}"}
+        return {"error": f"file not found: {p}",
+                "hint": "Проверь registry.path в config.local.yaml"}
 
     wb = load_workbook(p, read_only=True, data_only=True)
     try:
-        sheet_name = sheet or wb.sheetnames[0]
-        if sheet_name not in wb.sheetnames:
-            return {"error": f"sheet not found: {sheet_name}",
+        if sheet not in wb.sheetnames:
+            return {"error": f"sheet not found: {sheet}",
                     "sheet_names": wb.sheetnames}
-        ws = wb[sheet_name]
 
-        rows_iter = ws.iter_rows(values_only=True)
-        # Найдём строку с реальными заголовками — обычно первые 1-5 строк это шапки.
-        all_rows = list(rows_iter)
+        ws = wb[sheet]
+        all_rows = list(ws.iter_rows(values_only=True))
+
         header_row_idx = 0
         headers: list[str] = []
         for i, row in enumerate(all_rows[:10]):
@@ -286,8 +568,10 @@ def read_registry(path: str, sheet: Optional[str] = None, max_rows: int = 30) ->
                 break
 
         sample: list[dict] = []
-        for i, row in enumerate(all_rows[header_row_idx + 1: header_row_idx + 1 + max_rows],
-                                start=header_row_idx + 2):
+        for i, row in enumerate(
+            all_rows[header_row_idx + 1: header_row_idx + 1 + max_rows],
+            start=header_row_idx + 2,
+        ):
             cells = list(row) + [None] * (len(headers) - len(row))
             sample.append({
                 "row": i,
@@ -296,7 +580,7 @@ def read_registry(path: str, sheet: Optional[str] = None, max_rows: int = 30) ->
 
         return {
             "path": str(p),
-            "sheet": sheet_name,
+            "sheet": sheet,
             "sheet_names": wb.sheetnames,
             "header_row": header_row_idx + 1,
             "headers": headers,
@@ -307,15 +591,23 @@ def read_registry(path: str, sheet: Optional[str] = None, max_rows: int = 30) ->
 
 
 @tool
-def update_registry_cell(path: str, sheet: str, row: int, column: str, value: str) -> dict:
+def update_registry_cell(path: str = "", sheet: str = "", row: int = 0,
+                         column: str = "", value: str = "") -> dict:
     """Обновить одну ячейку в реестре.
+    path/sheet по умолчанию берутся из конфига.
     column — буква столбца (A, B, ...), row — номер строки (1-based).
     В режиме --dry-run изменения не сохраняются."""
     err = _require_openpyxl()
     if err:
         return {"error": err}
+    if not column or not row:
+        return {"error": "нужны column и row"}
+
+    path = _resolve_registry_path(path)
+    sheet = _resolve_registry_sheet(sheet or None)
+
     if DRY_RUN:
-        return {"dry_run": True, "would_set": f"{sheet}!{column}{row} = {value!r}"}
+        return {"dry_run": True, "would_set": f"{sheet}!{column.upper()}{row} = {value!r}"}
 
     p = Path(path).expanduser()
     if not p.exists():
@@ -338,16 +630,23 @@ def update_registry_cell(path: str, sheet: str, row: int, column: str, value: st
 
 
 @tool
-def add_registry_row(path: str, sheet: str, values: list[str]) -> dict:
+def add_registry_row(path: str = "", sheet: str = "",
+                     values: Optional[list[str]] = None) -> dict:
     """Добавить новую строку в конец листа реестра.
+    path/sheet по умолчанию берутся из конфига.
     values — список значений по порядку колонок (A, B, C, ...).
     В режиме --dry-run изменения не сохраняются."""
     err = _require_openpyxl()
     if err:
         return {"error": err}
+    if not values:
+        return {"error": "нужен непустой список values"}
+
+    path = _resolve_registry_path(path)
+    sheet = _resolve_registry_sheet(sheet or None)
+
     if DRY_RUN:
-        return {"dry_run": True, "would_append_to": f"{sheet}",
-                "values": values}
+        return {"dry_run": True, "would_append_to": sheet, "values": values}
 
     p = Path(path).expanduser()
     if not p.exists():
@@ -377,6 +676,8 @@ TOOLS = [
     parse_certificate,
     parse_csr,
     parse_private_key,
+    resolve_path,
+    list_certificate_roots,
     find_files,
     find_registry_files,
     read_registry,
@@ -385,14 +686,48 @@ TOOLS = [
 ]
 
 
-def build_agent(model: str, base_url: str, temperature: float = 0.0):
+def _make_agent(llm, tools, prompt: str):
+    """
+    Создать ReAct-агента.
+
+    Пробует новый API `langchain.agents.create_agent` (LangGraph V1+).
+    Если он недоступен — откатывается на `langgraph.prebuilt.create_react_agent`
+    с подавлением предупреждения о deprecated.
+    """
+    # 1. Пробуем новый API
+    try:
+        from langchain.agents import create_agent as _new_create_agent  # type: ignore
+        try:
+            return _new_create_agent(llm, tools, system_prompt=prompt)
+        except TypeError:
+            return _new_create_agent(llm, tools, prompt=prompt)
+    except ImportError:
+        pass
+
+    # 2. Fallback на старый API с подавлением предупреждения
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*create_react_agent has been moved.*",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            category=DeprecationWarning,
+            module=r"langgraph\..*",
+        )
+        from langgraph.prebuilt import create_react_agent  # type: ignore
+        return create_react_agent(llm, tools, prompt=prompt)
+
+
+def build_agent(model: str, base_url: str,
+                temperature: float = 0.0, num_ctx: int = 8192):
     llm = ChatOllama(
         model=model,
         base_url=base_url,
         temperature=temperature,
-        num_ctx=8192,
+        num_ctx=num_ctx,
     )
-    return create_react_agent(llm, TOOLS, prompt=SYSTEM_PROMPT)
+    return _make_agent(llm, TOOLS, build_system_prompt())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -407,7 +742,6 @@ def _print_result(result: dict) -> None:
     final = msgs[-1]
     content = getattr(final, "content", None)
     if isinstance(content, list):
-        # некоторые модели возвращают блоки
         parts = []
         for c in content:
             if isinstance(c, dict) and c.get("type") == "text":
@@ -418,45 +752,88 @@ def _print_result(result: dict) -> None:
     print(content or "")
 
 
+def _print_config_summary() -> None:
+    print("── Конфигурация ──────────────────────────────────────────────")
+    print(f"  Реестр:      {CONFIG['registry']['path']}")
+    print(f"  Лист:        {CONFIG['registry']['sheet']}")
+    roots = CONFIG["certificates"]["roots"] or []
+    if roots:
+        print(f"  Roots ({len(roots)}):")
+        for r in roots:
+            print(f"    - {r}")
+    else:
+        print("  Roots:       (не заданы)")
+    print(f"  Модель:      {CONFIG['ollama']['model']}")
+    print(f"  Ollama:      {CONFIG['ollama']['base_url']}")
+    print(f"  dry_run:     {DRY_RUN}")
+    print("──────────────────────────────────────────────────────────────\n")
+
+
 def main() -> int:
-    global DRY_RUN
+    global DRY_RUN, CONFIG
 
     parser = argparse.ArgumentParser(description="SSL/CSR Registry Agent (Ollama)")
-    parser.add_argument("--model", default=os.environ.get("REGISTRY_MODEL", "t-tech/T-lite-it-2.1:q8_0"),
-                        help="Имя модели в Ollama (по умолчанию t-lite-it-2.1)")
-    parser.add_argument("--base-url", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
-                        help="Адрес Ollama")
-    parser.add_argument("--registry", default="IPS_requests_and_certificates.xlsx",
-                        help="Путь к файлу реестра (подсказка для модели)")
-    parser.add_argument("--sheet", default="Реестр",
-                        help="Имя листа реестра (подсказка для модели)")
+    parser.add_argument("--config", default=None,
+                        help="Путь к YAML-конфигу (по умолчанию config.local.yaml). "
+                             "Также читается из REGISTRY_CONFIG.")
+    parser.add_argument("--model", default=None,
+                        help="Имя модели в Ollama (перекрывает config)")
+    parser.add_argument("--base-url", default=None,
+                        help="Адрес Ollama (перекрывает config)")
+    parser.add_argument("--registry", default=None,
+                        help="Путь к файлу реестра (перекрывает config)")
+    parser.add_argument("--sheet", default=None,
+                        help="Имя листа реестра (перекрывает config)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Не сохранять изменения в реестр")
+    parser.add_argument("--no-dry-run", action="store_true",
+                        help="Принудительно выключить dry-run")
     parser.add_argument("--stream", action="store_true",
                         help="Печатать прогресс шагов агента")
+    parser.add_argument("--print-config", action="store_true",
+                        help="Показать конфигурацию и выйти")
     parser.add_argument("query", nargs="*", help="Запрос на естественном языке")
     args = parser.parse_args()
 
-    DRY_RUN = args.dry_run
+    CONFIG = load_config(args.config)
+
+    if args.model:
+        CONFIG["ollama"]["model"] = args.model
+    if args.base_url:
+        CONFIG["ollama"]["base_url"] = args.base_url
+    if args.registry:
+        CONFIG["registry"]["path"] = args.registry
+    if args.sheet:
+        CONFIG["registry"]["sheet"] = args.sheet
+
+    if args.dry_run:
+        DRY_RUN = True
+    elif args.no_dry_run:
+        DRY_RUN = False
+    else:
+        DRY_RUN = bool(CONFIG["agent"]["dry_run"])
+
+    if args.print_config:
+        _print_config_summary()
+        return 0
+
     if DRY_RUN:
-        print("⚠  Режим --dry-run: изменения в реестр сохраняться НЕ будут.\n")
+        print("⚠  Режим dry-run: изменения в реестр сохраняться НЕ будут.\n")
 
-    agent = build_agent(args.model, args.base_url)
+    _print_config_summary()
 
-    # Контекст о реестре — даём модели сразу
-    context = (
-        f"Текущий реестр: {args.registry}\n"
-        f"Лист по умолчанию: {args.sheet}\n"
+    agent = build_agent(
+        model=CONFIG["ollama"]["model"],
+        base_url=CONFIG["ollama"]["base_url"],
+        temperature=float(CONFIG["ollama"]["temperature"]),
+        num_ctx=int(CONFIG["ollama"]["num_ctx"]),
     )
 
     if args.query:
-        query = context + " ".join(args.query)
-        _run_once(agent, query, stream=args.stream)
+        _run_once(agent, " ".join(args.query), stream=args.stream)
         return 0
 
-    # Интерактивный режим
     print("Интерактивный режим. Ctrl+D / 'exit' для выхода.\n")
-    print(context)
     try:
         while True:
             try:
@@ -468,7 +845,7 @@ def main() -> int:
                 continue
             if line.lower() in {"exit", "quit", ":q"}:
                 break
-            _run_once(agent, context + line, stream=args.stream)
+            _run_once(agent, line, stream=args.stream)
     except KeyboardInterrupt:
         print()
     return 0

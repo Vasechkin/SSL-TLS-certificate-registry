@@ -313,5 +313,7 @@ docker-compose.override.yml
 !docker-compose.yml
 !*.example
 !*.sample
+!config.example.yaml
+!config.example.yml
 !.env.example
 !cert_registry_agent.py
