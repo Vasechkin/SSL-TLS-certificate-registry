@@ -1,0 +1,24 @@
+# Явно бинарные — не пытаться показывать diff
+*.xlsx   binary
+*.xls    binary
+*.pem    binary
+*.key    binary
+*.crt    binary
+*.cer    binary
+*.csr    binary
+*.p12    binary
+*.pfx    binary
+*.p7b    binary
+*.zip    binary
+*.rar    binary
+
+# Текстовые — нормализация переводов строк
+*.py     text eol=lf
+*.md     text eol=lf
+*.txt    text eol=lf
+*.json   text eol=lf
+*.yaml   text eol=lf
+*.yml    text eol=lf
+
+# Кириллица в коде — корректная обработка
+*.py     working-tree-encoding=UTF-8
