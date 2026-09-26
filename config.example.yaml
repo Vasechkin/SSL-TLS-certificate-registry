@@ -40,3 +40,16 @@ agent:
   dry_run: false
   # Сколько строк показывать при чтении реестра
   max_rows_in_registry_read: 30
+
+# ── Автоматический импорт из входящей папки ──────────────────────────────────
+inbox:
+  # Сюда кладут отдельные PEM/DER-файлы, объединённые PEM и ZIP-архивы.
+  path: /ABSOLUTE/PATH/TO/in
+  processed: /ABSOLUTE/PATH/TO/in/processed
+  failed: /ABSOLUTE/PATH/TO/in/failed
+  max_file_bytes: 20971520
+  # Корни хранения. Внутри модель создаёт безопасный каталог по CN/назначению.
+  destinations:
+    certificate: /ABSOLUTE/PATH/TO/IPS/SSL
+    csr: /ABSOLUTE/PATH/TO/csr_req
+    key: /ABSOLUTE/PATH/TO/csr_req

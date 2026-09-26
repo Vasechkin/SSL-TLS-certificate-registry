@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import warnings
 from pathlib import Path
 from typing import Any, Optional
@@ -75,6 +76,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dry_run": False,
         "max_rows_in_registry_read": 30,
     },
+    "inbox": {
+        "path": "in",
+        "processed": "in/processed",
+        "failed": "in/failed",
+        "max_file_bytes": 20 * 1024 * 1024,
+        "destinations": {},
+    },
 }
 
 CONFIG: dict[str, Any] = {}
@@ -112,6 +120,7 @@ def load_config(explicit: Optional[str] = None) -> dict:
         "certificates": dict(DEFAULT_CONFIG["certificates"]),
         "ollama": dict(DEFAULT_CONFIG["ollama"]),
         "agent": dict(DEFAULT_CONFIG["agent"]),
+        "inbox": dict(DEFAULT_CONFIG["inbox"]),
     }
 
     path = _resolve_config_path(explicit)
@@ -291,9 +300,10 @@ def _run_text(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
         return -1, "", str(e)
 
 
-def _run_bytes(cmd: list[str], timeout: int = 30) -> tuple[int, bytes, bytes]:
+def _run_bytes(cmd: list[str], timeout: int = 30,
+               input_data: Optional[bytes] = None) -> tuple[int, bytes, bytes]:
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        p = subprocess.run(cmd, input=input_data, capture_output=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except Exception as e:
         return -1, b"", str(e).encode()
@@ -752,6 +762,39 @@ def _print_result(result: dict) -> None:
     print(content or "")
 
 
+def _print_inbox_report(report: dict[str, Any], dry_run: bool) -> None:
+    prefix = "Проверка завершена" if dry_run else "Импорт завершён"
+    print(f"{prefix}. Найдено входящих файлов: {report.get('scanned', 0)}.")
+    imported = report.get("imported", [])
+    if imported:
+        print("\nОбработанные файлы:")
+        for item in imported:
+            print(f"  {item['source']}")
+            for destination in item.get("destinations", []):
+                verb = "будет сохранён" if dry_run else "сохранён"
+                print(f"    - {verb}: {destination}")
+    failed = report.get("failed", [])
+    if failed:
+        print("\nОшибки:")
+        for item in failed:
+            print(f"  - {item['source']}: {item['error']}")
+    registry = report.get("registry", [])
+    if registry:
+        labels = {"created": "новая запись", "renewed": "продление", "updated": "обновлена"}
+        print("\nИзменения реестра:")
+        for item in registry:
+            print(
+                f"  - строка {item['row']}: {labels.get(item['action'], item['action'])}; "
+                f"CN={item.get('cn') or '(не указан)'}, файлов: {item['items']}"
+            )
+            removed = item.get("removed_expired_rows", [])
+            if removed:
+                rows = ", ".join(str(row) for row in removed)
+                print(f"    удалены истёкшие строки с тем же CN: {rows}")
+    if not imported and not failed:
+        print("Новых файлов нет.")
+
+
 def _print_config_summary() -> None:
     print("── Конфигурация ──────────────────────────────────────────────")
     print(f"  Реестр:      {CONFIG['registry']['path']}")
@@ -792,6 +835,12 @@ def main() -> int:
                         help="Печатать прогресс шагов агента")
     parser.add_argument("--print-config", action="store_true",
                         help="Показать конфигурацию и выйти")
+    parser.add_argument("--process-inbox", action="store_true",
+                        help="Один раз обработать новые файлы из inbox.path")
+    parser.add_argument("--watch-inbox", action="store_true",
+                        help="Постоянно следить за inbox.path")
+    parser.add_argument("--watch-interval", type=float, default=10.0,
+                        help="Интервал проверки inbox.path в секундах")
     parser.add_argument("query", nargs="*", help="Запрос на естественном языке")
     args = parser.parse_args()
 
@@ -821,6 +870,25 @@ def main() -> int:
         print("⚠  Режим dry-run: изменения в реестр сохраняться НЕ будут.\n")
 
     _print_config_summary()
+
+    if args.process_inbox or args.watch_inbox:
+        from certificate_inbox import InboxImporter
+
+        llm = ChatOllama(
+            model=CONFIG["ollama"]["model"],
+            base_url=CONFIG["ollama"]["base_url"],
+            temperature=float(CONFIG["ollama"]["temperature"]),
+            num_ctx=int(CONFIG["ollama"]["num_ctx"]),
+        )
+        importer = InboxImporter(
+            CONFIG, OPENSSL, _run_text, _run_bytes,
+            _parse_x509, _parse_csr, _parse_key, llm, DRY_RUN,
+        )
+        while True:
+            _print_inbox_report(importer.process_once(), DRY_RUN)
+            if not args.watch_inbox:
+                return 0
+            time.sleep(max(args.watch_interval, 1.0))
 
     agent = build_agent(
         model=CONFIG["ollama"]["model"],

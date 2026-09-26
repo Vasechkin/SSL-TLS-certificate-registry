@@ -156,6 +156,7 @@ keys/
 registry/
 data/
 private/
+in/
 !data/.gitkeep
 !certs/.gitkeep
 
